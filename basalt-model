@@ -1,0 +1,817 @@
+#!/usr/bin/env bash
+#
+# basalt-model — download Basalt model packs into the stable data home.
+#
+# The model list is taken live from the jesdga Hugging Face organisation
+# (cached 7 days), so new packs appear without touching this script. Packs
+# are fetched into ~/.local/share/basalt/models/ (override with
+# BASALT_MODELS_DIR), so the relative "models/..." paths in
+# basalt-config.json keep resolving no matter which engine version is
+# installed. Works across Basalt upgrades: nothing here depends on the
+# versioned engine directory.
+#
+# Usage:
+#   basalt-model list [--offline] [--no-color]
+#                                          every jesdga model, with pack sizes;
+#                                          marks installed packs: ✓ current,
+#                                          ↑ update available, ! size differs
+#   basalt-model files <model|repo> [--offline]
+#                                          .basalt files in one repo, with sizes
+#   basalt-model get <model> [--offline]   download a model's default pack
+#   basalt-model get <model> --file F.basalt
+#   basalt-model get F.basalt               a bare pack filename: its repo is
+#                                          found automatically
+#   basalt-model get --repo owner/repo --file F.basalt
+#                                          (any HF repo, e.g. community packs)
+#   basalt-model update [model...]        re-download installed packs whose
+#                                          content changed on Hugging Face;
+#                                          no argument refreshes everything
+#   basalt-model update --dry-run         show the plan, download nothing
+#
+# <model> is a slug or any unique prefix/substring of one (see "list"), or a
+# bare pack filename ("...basalt"), which finds its repo by itself.
+# After a download it prints the config entry to add to
+# ~/.local/share/basalt/basalt-config.json.
+
+set -euo pipefail
+
+DATA_HOME="${BASALT_DATA_HOME:-$HOME/.local/share/basalt}"
+MODELS_DIR="${BASALT_MODELS_DIR:-$DATA_HOME/models}"
+CONFIG_FILE="$DATA_HOME/basalt-config.json"
+CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/basalt-model"
+ORG="jesdga"
+API="https://huggingface.co/api"
+OFFLINE=0
+
+# Color only when writing to a terminal, and never with NO_COLOR set or
+# --no-color passed (the latter clears these in cmd_list).
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+    GREEN=$'\033[32m' YELLOW=$'\033[33m' CYAN=$'\033[36m' RESET=$'\033[0m'
+else
+    GREEN="" YELLOW="" CYAN="" RESET=""
+fi
+
+# Byte count -> human string (1024-based, one decimal).
+humansize() {
+    awk -v b="$1" 'BEGIN{
+        split("B KiB MiB GiB TiB", u, " "); i = 1
+        while (b >= 1024 && i < 5) { b /= 1024; i++ }
+        printf "%.1f%s", b, u[i]
+    }'
+}
+
+cache_fresh() { [ -f "$1" ] && [ -n "$(find "$1" -mtime -7 2>/dev/null)" ]; }
+
+# tree2_ = 3-column format (size, path, LFS oid); the old 2-column
+# tree_*.tsv caches are removed by cache_migrate.
+tree_cache_file() { printf '%s/tree2_%s.tsv' "$CACHE_DIR" "${1//\//_}"; }
+
+# jesdga/Qwen4-35B-A3B-Basalt -> qwen4-35b-a3b
+repo_slug() {
+    local s="${1#*/}"
+    if [[ "$s" == *-Basalt ]]; then s="${s%-Basalt}"; fi
+    printf '%s' "${s,,}"
+}
+
+# The org's model ids, one per line (live, or from the 7-day cache).
+org_models() {
+    local f="$CACHE_DIR/org-models.json"
+    if cache_fresh "$f"; then
+        jq -r '.[].id' "$f"
+        return 0
+    fi
+    if [ "$OFFLINE" = 1 ]; then
+        printf 'basalt-model: no cached model list for %s; run once online.\n' "$ORG" >&2
+        return 1
+    fi
+    mkdir -p "$CACHE_DIR"
+    local tmp="$f.tmp"
+    if curl -sS -m 20 "$API/models?author=$ORG&limit=100" > "$tmp" 2>/dev/null \
+        && jq -e 'type == "array"' "$tmp" >/dev/null 2>&1; then
+        mv "$tmp" "$f"
+        jq -r '.[].id' "$f"
+    else
+        rm -f "$tmp"
+        printf 'basalt-model: could not fetch the %s model list from Hugging Face.\n' "$ORG" >&2
+        return 1
+    fi
+}
+
+# ".basalt" files of one repo as "size<TAB>path<TAB>oid" lines (live, or
+# cached). oid is the LFS sha256 of the file content; empty for non-LFS.
+repo_files() {
+    local repo="$1"
+    local f; f="$(tree_cache_file "$repo")"
+    if cache_fresh "$f"; then
+        cat "$f"
+        return 0
+    fi
+    if [ "$OFFLINE" = 1 ]; then
+        return 1
+    fi
+    mkdir -p "$CACHE_DIR"
+    local tmp="$f.tmp"
+    if curl -sS -m 20 "$API/models/$repo/tree/main?recursive=true" 2>/dev/null \
+        | jq -r '.[] | select(.type == "file" and (.path | test("\\.basalt$")))
+                 | "\(.size)\t\(.path)\t\(.lfs.oid // "")"' > "$tmp" 2>/dev/null; then
+        mv "$tmp" "$f"
+        cat "$f"
+    else
+        rm -f "$tmp"
+        return 1
+    fi
+}
+
+# Installed state of one pack file: "ok" (local copy matches Hugging Face),
+# "upd" (HF carries newer content), "diff" (local copy differs) or "" (not
+# installed). The hf CLI stores the downloaded file's etag — the sha256 of
+# LFS content — in .cache/huggingface/download/<path>.metadata; comparing
+# it with the repo's current LFS oid detects updates even when the file
+# size is unchanged (which happened with the Qwen4 MTP-weight refresh).
+# Without stored metadata we fall back to a size comparison.
+pack_state() {
+    local sz="$1" path="$2" oid="$3"
+    local dest="$MODELS_DIR/$path"
+    [ -f "$dest" ] || return 0
+    local etag=""
+    local meta="$MODELS_DIR/.cache/huggingface/download/$path.metadata"
+    if [ -f "$meta" ]; then
+        # The metadata holds a 40-hex commit sha and a 64-hex etag; the
+        # 64-hex line is the file's sha256.
+        etag="$(grep -m1 -E '^[0-9a-fA-F]{64}$' "$meta" 2>/dev/null || true)"
+    fi
+    local actual; actual="$(stat -c %s "$dest" 2>/dev/null || echo -1)"
+    if [ -n "$etag" ] && [ -n "$oid" ]; then
+        etag="${etag,,}"; oid="${oid,,}"
+        if [ "$etag" != "$oid" ]; then printf 'upd'; return 0; fi
+        # Content matches; a differing size means the local file was
+        # modified after the download.
+        if [ "$actual" = "$sz" ]; then printf 'ok'; else printf 'diff'; fi
+        return 0
+    fi
+    if [ "$actual" = "$sz" ]; then printf 'ok'; else printf 'diff'; fi
+}
+
+# Documented default pack per repo (from the engine's model guides). Empty
+# for repos where the caller should pick (e.g. Gemma 4's three sizes).
+default_file_for() {
+    case "$1" in
+        jesdga/Qwen4-35B-A3B-Basalt)            printf 'Qwen4-35B-A3B-NVFP4.basalt' ;;
+        jesdga/Qwen3.8-Flash-Next-Basalt)       printf 'Qwen3.8-FN-NVFP4-DQ6_K.basalt' ;;
+        jesdga/DeepSeek-V4.1-Flash-1214-Basalt) printf 'DeepSeek-V4.1-Flash-1214-UD-IQ1_M.basalt' ;;
+        jesdga/DeepSeek-V4.1-Flash-1017-Basalt) printf 'DeepSeek-V4.1-Flash-1017-UD-IQ1_M.basalt' ;;
+        jesdga/Qwen3.8-27B-Basalt)              printf 'Qwen3.8-27B-QUASAR-NVFP4.basalt' ;;
+        jesdga/Qwen3.6-35B-A3B-Basalt)          printf 'Qwen3.6-35B-A3B-NVFP4.basalt' ;;
+        jesdga/Hy4-flash-Basalt)                printf 'Hy4-flash-NVFP4.basalt' ;;
+        jesdga/Inkling-2-Mini-Basalt)           printf 'Inkling-2-Mini-NVFP4-MX8.basalt' ;;
+        *)                                      printf '' ;;
+    esac
+}
+
+# Fetch every org repo's file list in parallel (cache-aware) into a temp
+# dir: "$PREFETCH_DIR/<idx>" holds one repo's files, "$PREFETCH_DIR/.ids"
+# the repo ids in the same order. The caller must `wait || true` before
+# reading results, and remove the dir when done.
+PREFETCH_DIR=""
+start_all_repo_fetches() {
+    local ids; ids="$(org_models)" || return 1
+    PREFETCH_DIR="$(mktemp -d)"
+    local x idx=0
+    while IFS= read -r x; do
+        ( repo_files "$x" > "$PREFETCH_DIR/$idx" 2>/dev/null \
+          || touch "$PREFETCH_DIR/$idx.failed" ) &
+        printf '%s\n' "$x" >> "$PREFETCH_DIR/.ids"
+        idx=$((idx+1))
+    done <<< "$ids"
+    return 0
+}
+
+usage() {
+    sed -n '3,34p' "$0" | sed 's/^# \{0,1\}//'
+    exit "${1:-0}"
+}
+
+cmd_list() {
+    local arg
+    for arg in "$@"; do
+        case "$arg" in
+            --offline)  OFFLINE=1 ;;
+            --no-color) GREEN=""; YELLOW=""; CYAN=""; RESET="" ;;
+            -h|--help)  usage ;;
+        esac
+    done
+
+    start_all_repo_fetches || return 1
+    local tmpdir="$PREFETCH_DIR"
+    # shellcheck disable=SC2064
+    trap "rm -rf '$tmpdir'" RETURN
+    wait || true
+
+    # Sort rows by slug.
+    local -a order=()
+    local x idx=0
+    while IFS= read -r x; do
+        order+=("$(repo_slug "$x")	$x	$idx")
+        idx=$((idx+1))
+    done < "$tmpdir/.ids"
+    printf '%s\n' "${order[@]}" | sort -t $'\t' -k1,1 > "$tmpdir/.order"
+
+    printf '%-48s %s\n' "SLUG (prefix for get)" "REPO"
+    printf '%-48s %s\n' "------------------------------------------------" "----"
+
+    # Per pack file: "ok" (✓ current), "upd" (↑ Hugging Face carries newer
+    # content) or "diff" (! local copy differs) — see pack_state.
+    local slug repo sz path oid st mark linec any_ok any_upd n=0
+    local -a fstate=()
+    local n_ok=0 n_upd=0 n_diff=0
+    while IFS=$'\t' read -r slug repo idx; do
+        fstate=()
+        if [ -s "$tmpdir/$idx" ]; then
+            while IFS=$'\t' read -r sz path oid; do
+                fstate+=("$(pack_state "$sz" "$path" "$oid")")
+            done < "$tmpdir/$idx"
+        fi
+
+        any_ok=0; any_upd=0
+        if [ "${#fstate[@]}" -gt 0 ]; then
+            for st in "${fstate[@]}"; do
+                if [ "$st" = ok ]; then any_ok=1; fi
+                if [ "$st" = upd ]; then any_upd=1; fi
+            done
+        fi
+
+        # Slug colour: green when a pack is current, cyan when an update
+        # is available but none is current.
+        local slugc=""
+        if [ "$any_ok" = 1 ]; then slugc="$GREEN"
+        elif [ "$any_upd" = 1 ]; then slugc="$CYAN"; fi
+        if [ -n "$slugc" ]; then
+            printf '%s%-48s%s %s\n' "$slugc" "$slug" "$RESET" "${repo#*/}"
+        else
+            printf '%-48s %s\n' "$slug" "${repo#*/}"
+        fi
+
+        if [ -f "$tmpdir/$idx.failed" ]; then
+            printf '    %s\n' "(file list unavailable — run online once to cache it)"
+        elif [ -s "$tmpdir/$idx" ]; then
+            n=0
+            while IFS=$'\t' read -r sz path oid; do
+                st="${fstate[$n]}"; n=$((n+1))
+                case "$st" in
+                    ok)   mark="✓"; linec="$GREEN"
+                          n_ok=$((n_ok+1)) ;;
+                    upd)  mark="↑"; linec="$CYAN"
+                          n_upd=$((n_upd+1)) ;;
+                    diff) mark="!"; linec="$YELLOW"
+                          n_diff=$((n_diff+1)) ;;
+                    *)    mark="";  linec="" ;;
+                esac
+                # Explicit spaces instead of printf %-Ns: the width of the
+                # multi-byte ✓ must not depend on the shell's locale.
+                printf '%s' "$linec"
+                if [ -n "$mark" ]; then printf '%s   ' "$mark"; else printf '    '; fi
+                printf '%10s  %s%s\n' "$(humansize "$sz")" "$path" "$RESET"
+            done < "$tmpdir/$idx"
+        else
+            printf '    %s\n' "(no .basalt files)"
+        fi
+    done < "$tmpdir/.order"
+
+    # Legend only when something was actually marked.
+    local n_installed=$((n_ok + n_upd + n_diff))
+    if [ "$n_installed" -gt 0 ]; then
+        local packword=packs updword=packs upd_verb=have
+        local diffword=files diff_verb=differ
+        if [ "$n_installed" = 1 ]; then packword=pack; fi
+        if [ "$n_upd" = 1 ]; then updword=pack; upd_verb=has; fi
+        if [ "$n_diff" = 1 ]; then diffword=file; diff_verb=differs; fi
+        echo
+        printf '%s %s installed in %s\n' "$n_installed" "$packword" "$MODELS_DIR"
+        if [ "$n_upd" -gt 0 ]; then
+            printf '%s %s %s an update on Hugging Face — refresh with basalt-model update\n' \
+                "$n_upd" "$updword" "$upd_verb"
+        fi
+        if [ "$n_diff" -gt 0 ]; then
+            printf '%s local %s %s in size from Hugging Face — refresh with basalt-model update\n' \
+                "$n_diff" "$diffword" "$diff_verb"
+        fi
+    fi
+
+    echo
+    echo "Download with:  basalt-model get <slug>            (default pack)"
+    echo "                basalt-model get <slug> --file F  (a specific pack)"
+    echo "Refresh with:   basalt-model update                (installed packs)"
+    echo "Community packs outside $ORG (e.g. ERNIE-5.5, STQ quants):"
+    echo "  basalt-model get --repo owner/name --file F.basalt"
+    echo "Lists, sizes and checksums are cached 7 days in $CACHE_DIR."
+    if [ "$OFFLINE" = 1 ]; then
+        echo "This run used --offline (cache only, no network)."
+    fi
+    return 0
+}
+
+cmd_files() {
+    local target=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --offline) OFFLINE=1; shift ;;
+            -h|--help) usage ;;
+            *)
+                if [ -z "$target" ]; then target="$1"; shift
+                else printf 'basalt-model: unexpected argument "%s"\n' "$1" >&2; exit 1
+                fi ;;
+        esac
+    done
+    [ -n "$target" ] || { printf 'usage: basalt-model files <model|owner/repo>\n' >&2; exit 1; }
+
+    local repo
+    if [[ "$target" == */* ]]; then
+        repo="$target"
+    else
+        repo="$(resolve_repo "$target")"
+    fi
+
+    local out
+    if ! out="$(repo_files "$repo")"; then
+        printf 'basalt-model: could not read the file list for %s\n' "$repo" >&2
+        if [ "$OFFLINE" = 1 ]; then
+            printf '(offline, and nothing cached — run once online)\n' >&2
+        fi
+        exit 1
+    fi
+    echo "$repo:"
+    if [ -z "$out" ]; then
+        echo "  (no .basalt files)"
+    else
+        printf '%s\n' "$out" | sort -t $'\t' -k2,2 \
+            | while IFS=$'\t' read -r sz path oid; do
+                printf '  %10s  %s\n' "$(humansize "$sz")" "$path"
+              done
+    fi
+}
+
+# Resolve a model name to a repo id: exact slug, then unique prefix, then
+# unique substring. A bare owner/repo passes through untouched.
+resolve_repo() {
+    local want; want="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+    if [[ "$want" == */* ]]; then
+        printf '%s\n' "$1"
+        return 0
+    fi
+
+    local ids; ids="$(org_models)" || return 1
+
+    local id slug
+    while IFS= read -r id; do
+        slug="$(repo_slug "$id")"
+        if [ "$slug" = "$want" ]; then
+            printf '%s\n' "$id"
+            return 0
+        fi
+    done <<< "$ids"
+
+    local -a matches=()
+    local pass
+    for pass in prefix substr; do
+        matches=()
+        while IFS= read -r id; do
+            slug="$(repo_slug "$id")"
+            if [ "$pass" = prefix ]; then
+                if [[ "$slug" == "$want"* ]]; then matches+=("$id"); fi
+            else
+                if [[ "$slug" == *"$want"* ]]; then matches+=("$id"); fi
+            fi
+        done <<< "$ids"
+        if [ "${#matches[@]}" = 1 ]; then
+            printf '%s\n' "${matches[0]}"
+            return 0
+        fi
+        if [ "${#matches[@]}" -gt 1 ]; then
+            break
+        fi
+    done
+
+    if [ "${#matches[@]}" -gt 1 ]; then
+        printf 'basalt-model: "%s" is ambiguous. Candidates:\n' "$want" >&2
+        for id in "${matches[@]}"; do
+            printf '  %s\n' "$(repo_slug "$id")" >&2
+        done
+        printf 'Be more specific, or use --repo owner/name.\n' >&2
+        return 1
+    fi
+    printf 'basalt-model: no %s model matches "%s". Run "basalt-model list".\n' "$ORG" "$want" >&2
+    return 1
+}
+
+# Which org repos carry a file with this name? Exact match first, then
+# case-insensitive. On a single hit prints "repo<TAB>path-in-repo"; returns
+# 1 if no repo has it, 2 if several do (the candidates are then listed on
+# stderr). Needs start_all_repo_fetches to have populated $PREFETCH_DIR.
+find_file_repos() {
+    local fname="$1"
+    local pass line id
+    local -a hits=()
+    local found_file=""
+    local idx=0
+    for pass in exact ignore; do
+        hits=(); found_file=""
+        idx=0
+        while IFS= read -r id; do
+            if [ -s "$PREFETCH_DIR/$idx" ]; then
+                if [ "$pass" = exact ]; then
+                    if cut -f2 "$PREFETCH_DIR/$idx" | grep -qxF "$fname"; then
+                        hits+=("$id"); found_file="$fname"
+                    fi
+                else
+                    # grep finds nothing on most repos — keep the
+                    # assignment from tripping set -e/pipefail.
+                    line="$(cut -f2 "$PREFETCH_DIR/$idx" | grep -ix "$fname" | head -1 || true)"
+                    if [ -n "$line" ]; then
+                        hits+=("$id"); found_file="$line"
+                    fi
+                fi
+            fi
+            idx=$((idx+1))
+        done < "$PREFETCH_DIR/.ids"
+        if [ "${#hits[@]}" -gt 0 ]; then break; fi
+    done
+
+    case "${#hits[@]}" in
+        1) printf '%s\t%s\n' "${hits[0]}" "$found_file"; return 0 ;;
+        0) return 1 ;;
+        *)
+            printf 'basalt-model: "%s" is in several repos:\n' "$fname" >&2
+            printf '%s\n' "${hits[@]}" | sed 's/^/  /' >&2
+            printf 'Use --repo owner/name --file %s instead.\n' "$fname" >&2
+            return 2
+            ;;
+    esac
+}
+
+cmd_get() {
+    local target="" file=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --offline) OFFLINE=1; shift ;;
+            --repo) target="${2:?--repo needs a value}"; shift 2 ;;
+            --repo=*) target="${1#--repo=}"; shift ;;
+            --file) file="${2:?--file needs a value}"; shift 2 ;;
+            --file=*) file="${1#--file=}"; shift ;;
+            -h|--help) usage ;;
+            *)
+                if [ -z "$target" ]; then target="$1"; shift
+                else printf 'basalt-model: unexpected argument "%s"\n' "$1" >&2; exit 1
+                fi ;;
+        esac
+    done
+    [ -n "$target" ] || { printf 'basalt-model: which model? usage: basalt-model get <slug>\n' >&2; exit 1; }
+
+    # A bare pack filename ("Qwen4-35B-A3B-NVFP4.basalt") instead of a model
+    # name: find which org repo carries it (exact, then case-insensitive).
+    if [[ "${target,,}" == *.basalt ]]; then
+        start_all_repo_fetches || exit 1
+        wait || true
+        local resolved rc=0 r_repo r_path
+        resolved="$(find_file_repos "$target")" || rc=$?
+        rm -rf "$PREFETCH_DIR"; PREFETCH_DIR=""
+        case "$rc" in
+            0)
+                IFS=$'\t' read -r r_repo r_path <<< "$resolved"
+                target="$r_repo"
+                file="$r_path"
+                ;;
+            1)
+                printf 'basalt-model: no %s repo has a file named "%s".\n' "$ORG" "$target" >&2
+                printf 'Find it with "basalt-model files <model>", or see all models with "basalt-model list".\n' >&2
+                exit 1
+                ;;
+            *)
+                # Candidates were already listed by find_file_repos.
+                exit 1
+                ;;
+        esac
+    fi
+
+    local repo; repo="$(resolve_repo "$target")"
+
+    local out
+    if ! out="$(repo_files "$repo")"; then
+        printf 'basalt-model: could not read the file list for %s\n' "$repo" >&2
+        if [ "$OFFLINE" = 1 ]; then
+            printf '(offline, and nothing cached — run once online)\n' >&2
+        fi
+        exit 1
+    fi
+    if [ -z "$out" ]; then
+        printf 'basalt-model: %s has no .basalt files to download.\n' "$repo" >&2
+        exit 1
+    fi
+
+    # Pick the file: --file wins; else the documented default if present;
+    # else the only pack; else ask.
+    if [ -z "$file" ]; then
+        local hinted; hinted="$(default_file_for "$repo")"
+        if [ -n "$hinted" ] && printf '%s\n' "$out" | cut -f2 | grep -qxF "$hinted"; then
+            file="$hinted"
+        elif [ "$(printf '%s\n' "$out" | wc -l)" = 1 ]; then
+            file="$(printf '%s\n' "$out" | cut -f2)"
+        fi
+    fi
+    if [ -z "$file" ]; then
+        printf 'basalt-model: %s has several packs — pick one:\n' "$repo" >&2
+        printf '%s\n' "$out" | sort -t $'\t' -k2,2 \
+            | while IFS=$'\t' read -r sz path oid; do
+                printf '  %10s  %s\n' "$(humansize "$sz")" "$path" >&2
+              done
+        printf 'Re-run with: basalt-model get %s --file <file>\n' "$target" >&2
+        exit 1
+    fi
+    if ! printf '%s\n' "$out" | cut -f2 | grep -qxF "$file"; then
+        printf 'basalt-model: %s has no file "%s". Its packs:\n' "$repo" "$file" >&2
+        printf '%s\n' "$out" | cut -f2 | sed 's/^/  /' >&2
+        exit 1
+    fi
+
+    # Prefer the hf CLI if installed; otherwise run it through uv, as the
+    # Basalt quick start does.
+    local hf_cmd=(hf)
+    if ! command -v hf >/dev/null 2>&1; then
+        command -v uv >/dev/null 2>&1 || {
+            printf 'basalt-model: neither "hf" nor "uv" found on PATH; install one of them.\n' >&2
+            exit 1
+        }
+        hf_cmd=(uv tool run --from huggingface-hub hf)
+    fi
+
+    mkdir -p "$MODELS_DIR"
+    local dest="$MODELS_DIR/$file"
+    if [ -f "$dest" ]; then
+        echo "Note: $dest already exists — running the download to verify/resume it."
+    fi
+
+    echo "Downloading $repo::$file"
+    echo "        into $MODELS_DIR/"
+    "${hf_cmd[@]}" download "$repo" "$file" --local-dir "$MODELS_DIR"
+
+    echo
+    echo "Done: $dest ($(du -h "$dest" | cut -f1))"
+    echo
+    local alias
+    alias="$(printf '%s' "${repo##*/}" | tr '[:upper:]' '[:lower:]')"
+    alias="${alias%-basalt}"
+    echo "To serve it, add this entry to the \"models\" array in:"
+    echo "  $CONFIG_FILE"
+    echo
+    printf '  { "model": "models/%s", "alias": "%s", "gpu": 0, "kv": "int8", "max-context": 131072 }\n' \
+        "$file" "$alias"
+    echo
+    echo "(Paths in the config are relative to the config file's directory."
+    echo " Adjust alias, gpu and max-context as you like, then restart: basalt-serve)"
+}
+
+# Re-download installed packs whose content changed on Hugging Face.
+#
+# Scope: no argument refreshes every installed pack of the org's repos;
+# model names (slug/prefix/substring, or a bare pack filename) narrow it to
+# one or more repos; --repo [--file] reaches community repos. Packs marked
+# ✓ (current) are left alone, packs that are not installed are skipped —
+# "get" installs those. The hf CLI does the freshness work per file: it
+# re-downloads when the stored etag differs from the remote one, and
+# re-hashes a local copy whose metadata is missing or outdated, so nothing
+# here needs to delete or pre-verify anything.
+cmd_update() {
+    local DRY=0
+    local -a targets=()
+    local repo_opt="" file_opt=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --offline)  OFFLINE=1; shift ;;
+            --dry-run)  DRY=1; shift ;;
+            --no-color) GREEN=""; YELLOW=""; CYAN=""; RESET="" ;;
+            --repo)     repo_opt="${2:?--repo needs a value}"; shift 2 ;;
+            --repo=*)   repo_opt="${1#--repo=}"; shift ;;
+            --file)     file_opt="${2:?--file needs a value}"; shift 2 ;;
+            --file=*)   file_opt="${1#--file=}"; shift ;;
+            -h|--help)  usage ;;
+            -*)         printf 'basalt-model update: unknown option "%s"\n' "$1" >&2; exit 1 ;;
+            *)          targets+=("$1"); shift ;;
+        esac
+    done
+    if [ -n "$repo_opt" ] && [ "${#targets[@]}" -gt 0 ]; then
+        printf 'basalt-model update: --repo cannot be combined with model names.\n' >&2
+        exit 1
+    fi
+    if [ -n "$file_opt" ] && [ "${#targets[@]}" -gt 0 ]; then
+        local t
+        for t in "${targets[@]}"; do
+            if [[ "${t,,}" == *.basalt ]]; then
+                printf 'basalt-model update: --file cannot be combined with a pack filename.\n' >&2
+                exit 1
+            fi
+        done
+    fi
+
+    # ---- Scan units: "repo" (all its packs) or "repo<TAB>path" (one pack) ----
+    local -a units=()
+    local prefetch=0 tmpdir=""
+
+    if [ -n "$repo_opt" ]; then
+        if [ -n "$file_opt" ]; then
+            units+=("$repo_opt"$'\t'"$file_opt")
+        else
+            units+=("$repo_opt")
+        fi
+    else
+        # One parallel prefetch pass serves every org-related need: bare
+        # "update" scans all repos, filename targets search them, slug
+        # targets resolve against them.
+        start_all_repo_fetches || exit 1
+        prefetch=1
+        tmpdir="$PREFETCH_DIR"
+        # shellcheck disable=SC2064
+        trap "rm -rf '$tmpdir'" RETURN
+        wait || true
+
+        local t resolved rc r_repo r_path
+        if [ "${#targets[@]}" = 0 ]; then
+            while IFS= read -r t; do units+=("$t"); done < "$tmpdir/.ids"
+        else
+            for t in "${targets[@]}"; do
+                rc=0
+                if [[ "${t,,}" == *.basalt ]]; then
+                    resolved="$(find_file_repos "$t")" || rc=$?
+                else
+                    resolved="$(resolve_repo "$t")" || rc=$?
+                fi
+                if [ "$rc" != 0 ]; then
+                    rm -rf "$PREFETCH_DIR"; PREFETCH_DIR=""
+                    exit 1
+                fi
+                if [[ "${t,,}" == *.basalt ]]; then
+                    IFS=$'\t' read -r r_repo r_path <<< "$resolved"
+                    units+=("$r_repo"$'\t'"$r_path")
+                else
+                    units+=("$resolved")
+                fi
+            done
+        fi
+    fi
+
+    # ---- Collect the work list: installed packs whose state is not "ok" ----
+    local -A seen=() repo_idx=()
+    local -a work=()
+    local n_current=0 n_absent=0 n_filter_hits=0
+
+    if [ "$prefetch" = 1 ]; then
+        local idx=0 x
+        while IFS= read -r x; do repo_idx["$x"]=$idx; idx=$((idx+1)); done < "$tmpdir/.ids"
+    fi
+
+    local unit repo path_filter sz path oid st key tree_out pidx
+    for unit in "${units[@]}"; do
+        IFS=$'\t' read -r repo path_filter <<< "$unit"
+        tree_out=""
+        if [ "$prefetch" = 1 ] && [ -n "${repo_idx[$repo]:-}" ]; then
+            pidx="${repo_idx[$repo]}"
+            if [ -f "$tmpdir/$pidx.failed" ]; then
+                printf 'basalt-model update: file list for %s unavailable — skipped.\n' "$repo" >&2
+                continue
+            fi
+            if [ -s "$tmpdir/$pidx" ]; then tree_out="$(cat "$tmpdir/$pidx")"; fi
+        else
+            if ! tree_out="$(repo_files "$repo")"; then
+                printf 'basalt-model update: could not read the file list for %s\n' "$repo" >&2
+                if [ "$OFFLINE" = 1 ]; then
+                    printf '(offline, and nothing cached — run once online)\n' >&2
+                fi
+                exit 1
+            fi
+        fi
+
+        while IFS=$'\t' read -r sz path oid; do
+            [ -n "$path" ] || continue
+            if [ -n "$path_filter" ]; then
+                if [ "$path" != "$path_filter" ]; then continue; fi
+                n_filter_hits=$((n_filter_hits+1))
+            fi
+            key="$repo|$path"
+            if [ -n "${seen[$key]:-}" ]; then continue; fi
+            seen[$key]=1
+            st="$(pack_state "$sz" "$path" "$oid")"
+            case "$st" in
+                ok) n_current=$((n_current+1)) ;;
+                "") n_absent=$((n_absent+1)) ;;
+                *)  work+=("$repo"$'\t'"$sz"$'\t'"$path"$'\t'"$oid"$'\t'"$st") ;;
+            esac
+        done <<< "$tree_out"
+    done
+
+    if [ -n "$file_opt" ] && [ "$n_filter_hits" = 0 ]; then
+        printf 'basalt-model update: no repo in scope has a file named "%s".\n' "$file_opt" >&2
+        exit 1
+    fi
+
+    # ---- Report the plan ----
+    if [ "${#work[@]}" = 0 ]; then
+        if [ "$n_current" -gt 0 ]; then
+            if [ "$n_current" = 1 ]; then
+                echo "Nothing to do: the 1 installed pack in scope is current."
+            else
+                echo "Nothing to do: all $n_current installed packs in scope are current."
+            fi
+        elif [ "$n_absent" -gt 0 ]; then
+            echo "Nothing to do: none of the $n_absent pack(s) in scope are installed — use basalt-model get."
+        else
+            echo "Nothing to do: no .basalt packs in scope."
+        fi
+        return 0
+    fi
+
+    local item r szv p o stv mark linec
+    echo "Update plan — ${#work[@]} pack(s) to refresh:"
+    for item in "${work[@]}"; do
+        IFS=$'\t' read -r r szv p o stv <<< "$item"
+        if [ "$stv" = upd ]; then mark="↑"; linec="$CYAN"
+        else mark="!"; linec="$YELLOW"; fi
+        printf '%s%s   %10s  %s  %s%s\n' "$linec" "$mark" "$(humansize "$szv")" "$p" "$r" "$RESET"
+    done
+
+    if [ "$DRY" = 1 ]; then
+        echo
+        echo "(dry run — nothing downloaded)"
+        return 0
+    fi
+
+    # ---- Download each stale pack, one after another ----
+    local hf_cmd=(hf)
+    if ! command -v hf >/dev/null 2>&1; then
+        command -v uv >/dev/null 2>&1 || {
+            printf 'basalt-model: neither "hf" nor "uv" found on PATH; install one of them.\n' >&2
+            exit 1
+        }
+        hf_cmd=(uv tool run --from huggingface-hub hf)
+    fi
+    mkdir -p "$MODELS_DIR"
+
+    local n_done=0
+    local -a failed=()
+    local post why
+    for item in "${work[@]}"; do
+        IFS=$'\t' read -r r szv p o stv <<< "$item"
+        if [ "$stv" = diff ]; then
+            why="local copy differs from Hugging Face"
+        else
+            why="update available on Hugging Face"
+        fi
+        echo
+        echo "Refreshing $p ($(humansize "$szv"), $why)"
+        if "${hf_cmd[@]}" download "$r" "$p" --local-dir "$MODELS_DIR"; then
+            post="$(pack_state "$szv" "$p" "$o")"
+            if [ "$post" = ok ]; then
+                n_done=$((n_done+1))
+                echo "OK: $p is now current."
+            else
+                printf 'basalt-model update: %s still differs after the download.\n' "$p" >&2
+                failed+=("$p")
+            fi
+        else
+            printf 'basalt-model update: download of %s failed.\n' "$p" >&2
+            failed+=("$p")
+        fi
+    done
+
+    echo
+    if [ "${#failed[@]}" = 0 ]; then
+        if [ "$n_done" = 1 ]; then
+            echo "Updated 1 pack. Confirm with: basalt-model list"
+        else
+            echo "Updated $n_done packs. Confirm with: basalt-model list"
+        fi
+        return 0
+    fi
+    printf 'basalt-model update: updated %s; %s failed:\n' "$n_done" "${#failed[@]}" >&2
+    printf '  %s\n' "${failed[@]}" >&2
+    return 1
+}
+
+# One-time cleanup of obsolete cache formats: the old per-file size cache
+# (*.basalt) and the 2-column tree_*.tsv caches — replaced by tree2_*.tsv,
+# which also stores each file's LFS oid.
+cache_migrate() {
+    if [ -d "$CACHE_DIR" ]; then
+        find "$CACHE_DIR" -maxdepth 1 -type f -name '*.basalt' -delete 2>/dev/null || true
+        find "$CACHE_DIR" -maxdepth 1 -type f -name 'tree_*.tsv' -delete 2>/dev/null || true
+    fi
+}
+
+cache_migrate
+
+case "${1:-}" in
+    list|ls)       shift; cmd_list "$@" ;;
+    files)         shift; cmd_files "$@" ;;
+    get|download)  shift; cmd_get "$@" ;;
+    update|upgrade) shift; cmd_update "$@" ;;
+    -h|--help|help) usage ;;
+    "")           usage 1 ;;
+    *)            printf 'basalt-model: unknown command "%s"\n\n' "$1" >&2; usage 1 ;;
+esac
