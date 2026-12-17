@@ -1,8 +1,48 @@
 # basalt-model
 
-A single-file bash CLI for downloading and keeping [Basalt](https://github.com/blekinge)
-model packs current from Hugging Face. Run `basalt-model --help` for usage;
-this README covers the parts that are *not* obvious from the tool itself.
+`basalt-model` is a single-file bash CLI for fetching and managing model
+packs for [Basalt](https://basaltllm.com), a local inference engine for
+large language models.
+
+Basalt runs `.basalt` model packs — quantized weight files of tens to
+hundreds of gigabytes — published as Hugging Face repos. This tool
+discovers them live from the
+[jesdga](https://huggingface.co/jesdga) organisation, downloads them into
+a stable local data home, and keeps them current when they change
+upstream:
+
+```console
+$ basalt-model list
+...
+qwen4-35b-a3b                                    Qwen4-35B-A3B-Basalt
+       57.6GiB  Qwen4-35B-A3B-MXFP8.basalt
+✓      32.0GiB  Qwen4-35B-A3B-NVFP4.basalt
+...
+
+$ basalt-model get qwen4      # download a model's default pack
+$ basalt-model update         # refresh installed packs changed upstream
+```
+
+The four commands (`basalt-model --help` for full usage):
+
+| Command | What it does |
+|---|---|
+| `list` | every org model with pack sizes; installed packs marked ✓ current, ↑ update available, ! size differs |
+| `files <model>` | the `.basalt` files in one repo, with sizes |
+| `get <model>` | download a pack — by slug, bare filename, `--file`, or `--repo` for community packs |
+| `update` | re-download every installed pack whose content changed on Hugging Face |
+
+Packs land in `~/.local/share/basalt/models/` (override with
+`BASALT_MODELS_DIR`). Basalt's server config refers to them with relative
+paths — `models/...` — which keep resolving across engine upgrades; see
+[Relationship to the Basalt engine](#relationship-to-the-basalt-engine).
+The tool itself runs on bash 5+ with `curl`, `jq`, and the `hf` CLI
+([dependencies](#dependencies)).
+
+The rest of this README covers the parts that are *not* obvious from the
+tool itself: how freshness is really decided, why nothing is ever deleted
+before a re-download, and how to test all of it without moving tens of
+gigabytes.
 
 ## The problem it solves
 
