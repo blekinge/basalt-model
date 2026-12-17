@@ -14,9 +14,11 @@
 #   basalt-model list [--offline] [--no-color]
 #                                          every jesdga model, with pack sizes;
 #                                          marks installed packs: ✓ current,
-#                                          ↑ update available, ! size differs
+#                                          ↑ update available, ! size differs;
+#                                          (default) marks what get fetches
 #   basalt-model files <model|repo> [--offline]
-#                                          .basalt files in one repo, with sizes
+#                                          .basalt files in one repo, with sizes;
+#                                          (default) marks what get fetches
 #   basalt-model get <model> [--offline]   download a model's default pack
 #   basalt-model get <model> --file F.basalt
 #   basalt-model get F.basalt               a bare pack filename: its repo is
@@ -187,7 +189,7 @@ start_all_repo_fetches() {
 }
 
 usage() {
-    sed -n '3,34p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '3,36p' "$0" | sed 's/^# \{0,1\}//'
     exit "${1:-0}"
 }
 
@@ -221,7 +223,7 @@ cmd_list() {
 
     # Per pack file: "ok" (✓ current), "upd" (↑ Hugging Face carries newer
     # content) or "diff" (! local copy differs) — see pack_state.
-    local slug repo sz path oid st mark linec any_ok any_upd n=0
+    local slug repo sz path oid st mark linec any_ok any_upd n=0 dflt dmark
     local -a fstate=()
     local n_ok=0 n_upd=0 n_diff=0
     while IFS=$'\t' read -r slug repo idx; do
@@ -254,6 +256,7 @@ cmd_list() {
         if [ -f "$tmpdir/$idx.failed" ]; then
             printf '    %s\n' "(file list unavailable — run online once to cache it)"
         elif [ -s "$tmpdir/$idx" ]; then
+            dflt="$(default_file_for "$repo")"
             n=0
             while IFS=$'\t' read -r sz path oid; do
                 st="${fstate[$n]}"; n=$((n+1))
@@ -270,7 +273,9 @@ cmd_list() {
                 # multi-byte ✓ must not depend on the shell's locale.
                 printf '%s' "$linec"
                 if [ -n "$mark" ]; then printf '%s   ' "$mark"; else printf '    '; fi
-                printf '%10s  %s%s\n' "$(humansize "$sz")" "$path" "$RESET"
+                dmark=""
+                if [ -n "$dflt" ] && [ "$path" = "$dflt" ]; then dmark="  (default)"; fi
+                printf '%10s  %s%s%s\n' "$(humansize "$sz")" "$path" "$dmark" "$RESET"
             done < "$tmpdir/$idx"
         else
             printf '    %s\n' "(no .basalt files)"
@@ -339,13 +344,17 @@ cmd_files() {
         fi
         exit 1
     fi
+    local dflt dmark
+    dflt="$(default_file_for "$repo")"
     echo "$repo:"
     if [ -z "$out" ]; then
         echo "  (no .basalt files)"
     else
         printf '%s\n' "$out" | sort -t $'\t' -k2,2 \
             | while IFS=$'\t' read -r sz path oid; do
-                printf '  %10s  %s\n' "$(humansize "$sz")" "$path"
+                dmark=""
+                if [ -n "$dflt" ] && [ "$path" = "$dflt" ]; then dmark="  (default)"; fi
+                printf '  %10s  %s%s\n' "$(humansize "$sz")" "$path" "$dmark"
               done
     fi
 }
