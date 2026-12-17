@@ -27,7 +27,7 @@ The four commands (`basalt-model --help` for full usage):
 
 | Command | What it does |
 |---|---|
-| `list` | every org model with pack sizes; installed packs marked ✓ current, ↑ update available, ! size differs |
+| `list` | every org model with pack sizes (repos carrying no `.basalt` files are hidden); installed packs marked ✓ current, ↑ update available, ! size differs |
 | `files <model>` | the `.basalt` files in one repo, with sizes |
 | `get <model>` | download a pack — by slug, bare filename, `--file`, or `--repo` for community packs |
 | `update` | re-download every installed pack whose content changed on Hugging Face |

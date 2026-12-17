@@ -12,7 +12,7 @@
 #
 # Usage:
 #   basalt-model list [--offline] [--no-color]
-#                                          every jesdga model, with pack sizes;
+#                                          every jesdga model with packs, sizes;
 #                                          marks installed packs: ✓ current,
 #                                          ↑ update available, ! size differs;
 #                                          (default) marks what get fetches
@@ -227,6 +227,13 @@ cmd_list() {
     local -a fstate=()
     local n_ok=0 n_upd=0 n_diff=0
     while IFS=$'\t' read -r slug repo idx; do
+        # Repos that carry no .basalt pack (placeholders, non-pack
+        # components) are noise here — skip them. A failed fetch stays
+        # visible: it might carry packs, we just do not know yet.
+        if [ ! -f "$tmpdir/$idx.failed" ] && [ ! -s "$tmpdir/$idx" ]; then
+            continue
+        fi
+
         fstate=()
         if [ -s "$tmpdir/$idx" ]; then
             while IFS=$'\t' read -r sz path oid; do
@@ -255,7 +262,7 @@ cmd_list() {
 
         if [ -f "$tmpdir/$idx.failed" ]; then
             printf '    %s\n' "(file list unavailable — run online once to cache it)"
-        elif [ -s "$tmpdir/$idx" ]; then
+        else
             dflt="$(default_file_for "$repo")"
             n=0
             while IFS=$'\t' read -r sz path oid; do
@@ -277,8 +284,6 @@ cmd_list() {
                 if [ -n "$dflt" ] && [ "$path" = "$dflt" ]; then dmark="  (default)"; fi
                 printf '%10s  %s%s%s\n' "$(humansize "$sz")" "$path" "$dmark" "$RESET"
             done < "$tmpdir/$idx"
-        else
-            printf '    %s\n' "(no .basalt files)"
         fi
     done < "$tmpdir/.order"
 
