@@ -280,11 +280,11 @@ cmd_list() {
     # Legend only when something was actually marked.
     local n_installed=$((n_ok + n_upd + n_diff))
     if [ "$n_installed" -gt 0 ]; then
-        local packword=packs updword=packs upd_verb=have
-        local diffword=files diff_verb=differ
-        if [ "$n_installed" = 1 ]; then packword=pack; fi
-        if [ "$n_upd" = 1 ]; then updword=pack; upd_verb=has; fi
-        if [ "$n_diff" = 1 ]; then diffword=file; diff_verb=differs; fi
+        local packword='packs' updword='packs' upd_verb='have'
+        local diffword='files' diff_verb='differ'
+        if [ "$n_installed" = 1 ]; then packword='pack'; fi
+        if [ "$n_upd" = 1 ]; then updword='pack'; upd_verb='has'; fi
+        if [ "$n_diff" = 1 ]; then diffword='file'; diff_verb='differs'; fi
         echo
         printf '%s %s installed in %s\n' "$n_installed" "$packword" "$MODELS_DIR"
         if [ "$n_upd" -gt 0 ]; then
