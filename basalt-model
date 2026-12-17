@@ -29,6 +29,11 @@
 #                                          content changed on Hugging Face;
 #                                          no argument refreshes everything
 #   basalt-model update --dry-run         show the plan, download nothing
+#   basalt-model clean [--force]          remove orphaned partial-download
+#                                          files (*.incomplete) left behind
+#                                          by hard-killed downloads; files an
+#                                          active download holds are kept
+#                                          (--force removes them anyway)
 #
 # <model> is a slug or any unique prefix/substring of one (see "list"), or a
 # bare pack filename ("...basalt"), which finds its repo by itself.
@@ -189,7 +194,7 @@ start_all_repo_fetches() {
 }
 
 usage() {
-    sed -n '3,36p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '3,41p' "$0" | sed 's/^# \{0,1\}//'
     exit "${1:-0}"
 }
 
@@ -808,6 +813,91 @@ cmd_update() {
     return 1
 }
 
+# Remove orphaned partial-download files: the *.incomplete temp files hf
+# leaves in the download cache when a download was killed hard (SIGKILL,
+# power loss). A graceful stop (Ctrl-C) cleans up after itself, and since
+# every attempt writes to a process-unique temp name (huggingface_hub
+# PR #4228) an orphan is never resumed — it is dead weight.
+#
+# Active downloads are told apart from orphans by checking /proc: a running
+# hf holds its temp file open, so any *.incomplete some process has an fd
+# on is kept (as is anything modified within the last minute, as a safety
+# net against races). --force removes everything regardless.
+cmd_clean() {
+    local force=0 arg
+    for arg in "$@"; do
+        case "$arg" in
+            --force|-f) force=1 ;;
+            -h|--help)  usage ;;
+        esac
+    done
+
+    local cachedir="$MODELS_DIR/.cache"
+    if [ ! -d "$cachedir" ]; then
+        printf 'Nothing to clean: no download cache under %s\n' "$MODELS_DIR"
+        return 0
+    fi
+    if [ "$force" = 1 ]; then
+        printf 'basalt-model clean: --force — removing files even if in use\n' >&2
+    fi
+
+    # Targets of every fd pointing into the cache: files a process holds
+    # open belong to a running download.
+    local -A open_set=()
+    local t
+    while IFS= read -r t; do
+        if [ -n "$t" ]; then open_set["$t"]=1; fi
+    done < <(find /proc/[0-9]*/fd -lname "$cachedir/*.incomplete" -printf '%l\n' 2>/dev/null || true)
+
+    local now; now="$(date +%s)"
+    local n_freed=0 freed=0 n_kept=0 f rel sz age
+    local -a kept=()
+    while IFS= read -r f; do
+        rel="${f#"$cachedir"/}"
+        sz="$(stat -c %s "$f")"
+        age=$(( now - "$(stat -c %Y "$f")" ))
+
+        if [ "$force" = 0 ]; then
+            if [ -n "${open_set["$f"]:-}" ]; then
+                n_kept=$((n_kept+1))
+                kept+=("$rel  (open by a running download, $(humansize "$sz"))")
+                continue
+            fi
+            if [ "$age" -lt 60 ]; then
+                n_kept=$((n_kept+1))
+                kept+=("$rel  (modified ${age}s ago, $(humansize "$sz"))")
+                continue
+            fi
+        fi
+
+        if rm -f "$f"; then
+            n_freed=$((n_freed+1))
+            freed=$((freed+sz))
+            printf 'removed %s  (%s)\n' "$rel" "$(humansize "$sz")"
+        else
+            printf 'basalt-model clean: could not remove %s\n' "$f" >&2
+        fi
+    done < <(find "$cachedir" -type f -name '*.incomplete' | sort)
+
+    if [ "$n_freed" = 0 ] && [ "$n_kept" = 0 ]; then
+        printf 'Nothing to clean: no partial downloads under %s\n' "$cachedir"
+        return 0
+    fi
+    if [ "$n_freed" -gt 0 ]; then
+        local fword='files'
+        if [ "$n_freed" = 1 ]; then fword='file'; fi
+        printf 'Freed %s (%s %s)\n' "$(humansize "$freed")" "$n_freed" "$fword"
+    fi
+    if [ "$n_kept" -gt 0 ]; then
+        local kword='files'
+        if [ "$n_kept" = 1 ]; then kword='file'; fi
+        printf 'Kept %s %s in active use:\n' "$n_kept" "$kword"
+        printf '  %s\n' "${kept[@]}"
+        printf 'Remove anyway with: basalt-model clean --force\n'
+    fi
+    return 0
+}
+
 # One-time cleanup of obsolete cache formats: the old per-file size cache
 # (*.basalt) and the 2-column tree_*.tsv caches — replaced by tree2_*.tsv,
 # which also stores each file's LFS oid.
@@ -825,6 +915,7 @@ case "${1:-}" in
     files)         shift; cmd_files "$@" ;;
     get|download)  shift; cmd_get "$@" ;;
     update|upgrade) shift; cmd_update "$@" ;;
+    clean)          shift; cmd_clean "$@" ;;
     -h|--help|help) usage ;;
     "")           usage 1 ;;
     *)            printf 'basalt-model: unknown command "%s"\n\n' "$1" >&2; usage 1 ;;

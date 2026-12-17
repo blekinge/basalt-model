@@ -23,7 +23,7 @@ $ basalt-model get qwen4      # download a model's default pack
 $ basalt-model update         # refresh installed packs changed upstream
 ```
 
-The four commands (`basalt-model --help` for full usage):
+The five commands (`basalt-model --help` for full usage):
 
 | Command | What it does |
 |---|---|
@@ -31,6 +31,7 @@ The four commands (`basalt-model --help` for full usage):
 | `files <model>` | the `.basalt` files in one repo, with sizes |
 | `get <model>` | download a pack — by slug, bare filename, `--file`, or `--repo` for community packs |
 | `update` | re-download every installed pack whose content changed on Hugging Face |
+| `clean` | remove orphaned partial-download files left by hard-killed downloads; files an active download holds are kept (`--force` to override) |
 
 Packs land in `~/.local/share/basalt/models/` (override with
 `BASALT_MODELS_DIR`). Basalt's server config refers to them with relative
@@ -104,6 +105,23 @@ So a stale local file always falls through to a full re-download, and a
 current file is verified in a fraction of a second. Each refreshed pack
 is re-checked after the download (`pack_state` again) before being
 reported as done.
+
+## Partial downloads and `clean`
+
+An interrupted download never leaves a half-written pack: `hf` writes to a
+temp file and moves it into `models/` only after the full transfer, so the
+pack either appears complete or not at all. What *can* survive an
+interruption is the temp file itself — a graceful Ctrl-C removes it, but a
+hard kill (SIGKILL, power loss) leaves a `*.incomplete` orphan in the
+download cache under `models/.cache/`.
+
+Those orphans are never resumed: every download attempt uses a
+process-unique temp name (huggingface_hub PR #4228), so a leftover partial
+file is pure dead weight that re-running `get` ignores. `basalt-model
+clean` removes them, reporting the bytes freed. It never touches a file a
+running download holds open — it checks `/proc` for open fds on each
+candidate, with a one-minute recency net as a second safety net — and
+`--force` overrides that protection.
 
 ## Relationship to the Basalt engine
 

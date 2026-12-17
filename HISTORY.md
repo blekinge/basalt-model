@@ -108,6 +108,28 @@ interrupted downloads resume on re-run.
   the run continues, exiting 1 if anything failed; every completed
   download is re-checked with `pack_state` before being reported OK.
 
+## Phase 4: `clean`
+
+A question about stopped downloads led here. Reading the huggingface_hub
+v2.8.0 source (`file_download.py::_download_to_tmp_and_move`) settled the
+facts:
+
+- the pack file itself never appears half-written: the download goes to a
+  temp file and is moved into place only after the full transfer;
+- a graceful stop (Ctrl-C) removes the temp file in a `finally` clause;
+- a hard kill (SIGKILL, power loss) leaves it behind as `*.incomplete` in
+  the download cache under the models dir;
+- orphans are never resumed: since PR #4228 every attempt uses a
+  process-unique temp name, so a leftover partial file is dead weight
+  that re-running `get` ignores.
+
+`clean` therefore only deletes. Telling orphans from live downloads uses
+`/proc`: a running `hf` holds its temp file open, so any `*.incomplete`
+some process has an fd on is kept — plus anything modified within the last
+minute, as a race safety net. `--force` removes everything regardless.
+Verified against a real in-flight download: its 20 GiB temp file was
+correctly kept.
+
 ## Bash pitfalls encountered (kept as warnings)
 
 The script runs under `set -euo pipefail`, and several real bugs came from
@@ -122,6 +144,9 @@ shell:
   overwrote the first.
 - `$!` (last background PID) typed where a mark variable was meant.
 - A literal tab inside a `${var:+...}` expansion instead of `$'\t'`.
+- Bare-word assignments where the word is itself a command name
+  (`diffword=file`) trip SC2209 — linters read it as a missing `$(...)`.
+  Quote such words (`fword='file'`); hit twice (list legend, clean summary).
 
 ## Test coverage
 
@@ -142,6 +167,10 @@ packs (see README, "Testing without tens of gigabytes"):
   piped, alignment under `LC_ALL=C` and UTF-8.
 - Regressions: `get` verify-only fast path, case-insensitive filename
   resolution, resume behavior, `files`, help rendering.
+- `clean`: no-cache and empty-cache messages; orphans (including one in a
+  subdirectory) removed with sizes; a file held open by a live process and
+  a recently-modified file kept with reasons; `--force` override; a real
+  in-flight download's temp file kept untouched.
 
 ## Ecosystem notes
 
